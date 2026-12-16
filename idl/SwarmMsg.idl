@@ -1,0 +1,49 @@
+module swarm {
+    struct Heartbeat {
+        @key string<32> node_id;
+        string<16> role;
+        string<16> platform;
+        string<16> fw_version;
+        long state;             // 0=IDLE, 1=READY, 2=PERFORMING, 3=ESTOP
+        long expression;        // 0=IDLE, 1=BLINK, 2=HAPPY, 3=DANCE, 4=ALERT, 5=ESTOP
+        unsigned long seq;
+        long long mono_ms;
+        long long clock_offset_us;
+        long rtt_us;
+        long last_sync_err_us;
+        unsigned short als;
+        unsigned short ps;
+        float imu_g_delta;
+        float ui_fps;
+        string<64> detail;
+    };
+
+    struct TimeSync {
+        @key string<32> target_id;
+        string<32> sender_id;
+        unsigned long sync_seq;
+        octet kind;             // 0=PING(master->worker), 1=PONG(worker->master), 2=APPLY(master->worker)
+        long long t1_master_us;
+        long long t2_worker_rx_us;
+        long long t3_worker_tx_us;
+        long long offset_us;
+        long rtt_us;
+    };
+
+    struct SwarmCmd {
+        @key string<32> target_id;
+        string<32> sender_id;
+        unsigned long cmd_id;
+        long cmd_type;          // 0=NOP, 1=PREPARE, 2=START_AT, 3=STOP, 4=SET_EXPR, 5=LOAD_SCRIPT, 6=RESET_ESTOP
+        long priority;          // 100=ESTOP, 80=CONSOLE_STOP, 50=CHOREOGRAPHY, 20=INTERACT
+        long long exec_master_us;
+        string<2048> payload;
+    };
+
+    struct SwarmEstop {
+        @key string<32> source_id;
+        unsigned long estop_seq;
+        octet active;           // 1=ACTIVE, 0=CLEARED
+        string<64> reason;
+    };
+};

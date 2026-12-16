@@ -1,0 +1,12 @@
+build-x86/
+build-arm/
+third_party/cyclonedds/
+third_party/lvgl/
+*.o
+*.a
+*.so
+*.log
+.vscode/
+__pycache__/
+*.pyc
+Testing/
