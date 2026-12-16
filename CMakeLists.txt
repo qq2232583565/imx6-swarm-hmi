@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(imx6-swarm-hmi VERSION 0.3.0 LANGUAGES C CXX)
+project(imx6-swarm-hmi VERSION 0.4.0 LANGUAGES C CXX)
 
 set(CMAKE_C_STANDARD 99)
 set(CMAKE_CXX_STANDARD 11)
@@ -10,13 +10,17 @@ find_package(Threads REQUIRED)
 
 if(CMAKE_CROSSCOMPILING)
     set(DEFAULT_MOCK OFF)
+    set(DEFAULT_LVGL ON)
     set(CDDS_PREFIX "${CMAKE_CURRENT_SOURCE_DIR}/third_party/cyclonedds/install-arm")
 else()
     set(DEFAULT_MOCK ON)
+    set(DEFAULT_LVGL OFF)
     set(CDDS_PREFIX "${CMAKE_CURRENT_SOURCE_DIR}/third_party/cyclonedds/install-x86")
 endif()
 
 option(ENABLE_MOCK "Use x86 mock HAL instead of i.MX6ULL hardware drivers" ${DEFAULT_MOCK})
+option(ENABLE_LVGL "Build LVGL 8.3.11 800x480 robot eye screen UI" ${DEFAULT_LVGL})
+
 if(ENABLE_MOCK)
     set(HAL_SRC src/hal/hal_mock.cpp)
 else()
@@ -38,7 +42,7 @@ add_custom_command(
     COMMENT "Generating CycloneDDS C types from SwarmMsg.idl"
 )
 
-# 1. 纯算法核心库（状态机 + 四时间戳对时 + JSON 三轨统一时间轴调度器）
+# 1. 纯算法核心库
 add_library(swarm_core STATIC
     src/core/swarm_fsm.cpp
     src/core/time_sync.cpp
@@ -49,11 +53,32 @@ target_include_directories(swarm_core PUBLIC
 )
 target_compile_options(swarm_core PRIVATE -Wall -Wextra -O2 -g)
 
-# 2. 主节点可执行程序（x86 虚拟节点 + ARM 开发板共用源码）
+# 2. 可选 LVGL 8.3.11 静态库（ARM 交叉编译默认自动开启）
+set(LVGL_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/lvgl")
+set(UI_SOURCES src/ui/eye_engine.cpp)
+set(LVGL_ACTIVE OFF)
+if(ENABLE_LVGL AND EXISTS "${LVGL_DIR}/lvgl.h")
+    file(GLOB_RECURSE LVGL_C_SOURCES "${LVGL_DIR}/src/*.c")
+    add_library(lvgl_embed STATIC ${LVGL_C_SOURCES})
+    target_include_directories(lvgl_embed PUBLIC
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/ui"
+        "${LVGL_DIR}"
+    )
+    target_compile_definitions(lvgl_embed PUBLIC LV_CONF_INCLUDE_SIMPLE)
+    target_compile_options(lvgl_embed PRIVATE -O2 -std=gnu99 -w)
+    list(APPEND UI_SOURCES src/ui/fb_evdev_hal.cpp)
+    set(LVGL_ACTIVE ON)
+    message(STATUS "=== LVGL 8.3.11 Robot Eye UI: ENABLED ===")
+else()
+    message(STATUS "=== LVGL 8.3.11 Robot Eye UI: OFF (headless) ===")
+endif()
+
+# 3. 主节点可执行程序
 add_executable(swarm_node
     src/main_node.cpp
     src/dds/dds_bus.cpp
     "${HAL_SRC}"
+    ${UI_SOURCES}
     "${IDL_GEN_C}"
 )
 target_include_directories(swarm_node PRIVATE
@@ -73,8 +98,16 @@ target_link_libraries(swarm_node PRIVATE
     dl
     m
 )
+if(LVGL_ACTIVE)
+    target_compile_definitions(swarm_node PRIVATE SWARM_HAS_LVGL=1)
+    target_include_directories(swarm_node PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/ui"
+        "${LVGL_DIR}"
+    )
+    target_link_libraries(swarm_node PRIVATE lvgl_embed)
+endif()
 
-# 3. 宿主机单元测试（仅非交叉编译时启用）
+# 4. 宿主机单元测试
 if(NOT CMAKE_CROSSCOMPILING)
     enable_testing()
     add_executable(test_swarm_core
