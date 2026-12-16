@@ -1,7 +1,9 @@
 #include "common/clock_util.h"
 #include "core/swarm_fsm.h"
 #include "core/time_sync.h"
+#include "core/timeline.h"
 #include "dds/dds_bus.h"
+#include "hal/swarm_hal.h"
 
 #include <sys/select.h>
 #include <unistd.h>
@@ -12,7 +14,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <map>
+#include <memory>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -20,7 +25,7 @@ using namespace swarm_app;
 
 namespace {
 
-static const char* kFwVersion = "0.2.0";
+static const char* kFwVersion = "0.3.0";
 
 #if defined(__arm__) || defined(__aarch64__)
 static const char* kPlatform = "imx6ull-arm";
@@ -39,6 +44,17 @@ void copy_cstr(char (&dst)[N], const std::string& src) {
     std::snprintf(dst, N, "%s", src.c_str());
 }
 
+bool read_file_text(const std::string& path, std::string* out_text) {
+    std::ifstream ifs(path.c_str());
+    if (!ifs.is_open()) {
+        return false;
+    }
+    std::ostringstream oss;
+    oss << ifs.rdbuf();
+    *out_text = oss.str();
+    return true;
+}
+
 struct PeerState {
     std::string node_id;
     std::string role;
@@ -49,13 +65,14 @@ struct PeerState {
     uint32_t last_seq;
     int64_t last_seen_us;
     bool online;
+    uint16_t als;
+    uint16_t ps;
+    float imu_g_delta;
 
-    // Master 维护的每个 Worker 的对时滤波器与实测统计
     MinRttFilter rtt_filter;
     uint32_t pending_sync_seq;
     int32_t reported_sched_err_us;
 
-    // 多轮同步压测汇总
     uint32_t last_reported_cmd;
     int32_t sync_rounds;
     double sum_abs_obs_skew_ms;
@@ -69,6 +86,9 @@ struct PeerState {
           last_seq(0),
           last_seen_us(0),
           online(false),
+          als(0),
+          ps(0),
+          imu_g_delta(0.0f),
           rtt_filter(8, 500000LL),
           pending_sync_seq(0),
           reported_sched_err_us(0),
@@ -92,24 +112,27 @@ bool stdin_has_line() {
 
 void print_usage(const char* prog) {
     std::printf(
-        "Usage: %s --node-id <id> --role <master|worker> [--iface <eth1|ens37>] "
-        "[--subnet <192.168.5.>] [--auto-demo <rounds>]\n",
+        "Usage: %s --node-id <id> --role <master|worker> [--iface <eth1|ens37>]\n"
+        "          [--subnet <192.168.5.>] [--script <choreography/demo_dance.json>]\n"
+        "          [--ps-thresh <200>] [--imu-thresh <0.85>] [--auto-demo <rounds>]\n",
         prog);
 }
 
 void print_master_help() {
     std::printf(
-        "\n--- Master Interactive Commands ---\n"
-        "  status    : 显示在线节点、RTT、时钟偏移与状态\n"
-        "  demo      : 执行 1 轮同步触发演示 (PREPARE -> START_AT +1.5s -> 实测偏差 -> STOP)\n"
-        "  prep      : 发送 PREPARE (prio=50)\n"
-        "  start     : 发送 START_AT (+1.5s, prio=50)\n"
-        "  conflict  : 发送低优先级表情交互 SET_EXPR(prio=20) 验证演出中冲突拒绝\n"
-        "  stop      : 发送 STOP (prio=80)\n"
-        "  estop     : 广播全群 ESTOP 急停 (prio=100)\n"
-        "  reset     : 发送 RESET_ESTOP 解锁急停 (prio=100)\n"
-        "  quit      : 优雅退出\n"
-        "-----------------------------------\n");
+        "\n--- Master Interactive Commands (v%s) ---\n"
+        "  status            : 显示在线节点、RTT、偏移、状态与板载传感器实时读数\n"
+        "  demo              : 执行 1 轮完整三轨同步演出 (PREPARE -> START_AT +1.5s -> 剧本结束)\n"
+        "  load <json_path>  : 读取 JSON 剧本并热下发给全群 (例: load choreography/demo_dance.json)\n"
+        "  prep              : 发送 PREPARE (prio=50)\n"
+        "  start             : 发送 START_AT (+1.5s, prio=50)\n"
+        "  conflict          : 发送低优先级表情交互 SET_EXPR(prio=20) 验证演出中冲突拒绝\n"
+        "  stop              : 发送 STOP (prio=80)\n"
+        "  estop             : 广播全群 ESTOP 急停 (prio=100)\n"
+        "  reset             : 发送 RESET_ESTOP 解锁急停 (prio=100)\n"
+        "  quit              : 优雅退出\n"
+        "---------------------------------------------\n",
+        kFwVersion);
 }
 
 }  // namespace
@@ -117,8 +140,11 @@ void print_master_help() {
 int main(int argc, char** argv) {
     std::string node_id = "node-01";
     std::string role = "worker";
+    std::string script_path = "choreography/demo_dance.json";
     DdsConfig dds_cfg;
     int auto_demo_rounds = 0;
+    uint16_t ps_near_thresh = 200;
+    float imu_impact_thresh = 0.85f;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg(argv[i]);
@@ -130,6 +156,12 @@ int main(int argc, char** argv) {
             dds_cfg.preferred_iface = argv[++i];
         } else if (arg == "--subnet" && i + 1 < argc) {
             dds_cfg.subnet_prefix = argv[++i];
+        } else if (arg == "--script" && i + 1 < argc) {
+            script_path = argv[++i];
+        } else if (arg == "--ps-thresh" && i + 1 < argc) {
+            ps_near_thresh = static_cast<uint16_t>(std::atoi(argv[++i]));
+        } else if (arg == "--imu-thresh" && i + 1 < argc) {
+            imu_impact_thresh = static_cast<float>(std::atof(argv[++i]));
         } else if (arg == "--auto-demo" && i + 1 < argc) {
             auto_demo_rounds = std::atoi(argv[++i]);
         } else if (arg == "-h" || arg == "--help") {
@@ -150,13 +182,44 @@ int main(int argc, char** argv) {
         return EXIT_FAILURE;
     }
 
+    std::unique_ptr<ISwarmHal> hal = create_swarm_hal();
+    hal->init();
+
     SwarmFsm fsm;
     FutureTrigger trigger;
+    TimelineScheduler timeline;
 
-    int64_t my_clock_offset_us = 0;  // Master 恒为 0，Worker 由 APPLY 更新
+    // 加载初始演出剧本（优先磁盘文件，不存在则自动使用内置默认剧本兜底）
+    {
+        TimelineScript init_script;
+        std::string err;
+        if (load_choreography_file(script_path, &init_script, &err)) {
+            timeline.load_script(init_script);
+            std::printf("[%s] [SCRIPT] loaded '%s' from %s (%zu events, %lldms)\n",
+                        wall_time_hms().c_str(), init_script.name.c_str(),
+                        script_path.c_str(), init_script.events.size(),
+                        static_cast<long long>(init_script.duration_ms));
+        } else {
+            timeline.load_json(default_choreography_json(), &err);
+            std::printf("[%s] [SCRIPT] using built-in '%s' (%zu events, %lldms)\n",
+                        wall_time_hms().c_str(), timeline.script().name.c_str(),
+                        timeline.script().events.size(),
+                        static_cast<long long>(timeline.script().duration_ms));
+        }
+    }
+
+    int64_t my_clock_offset_us = 0;
     int32_t my_rtt_us = 0;
     int32_t my_last_sched_err_us = 0;
     bool my_synced = is_master;
+    SensorSnapshot last_sensor;
+
+    // 硬件交互与安全状态跟踪
+    bool ps_near_latched = false;
+    int imu_spike_streak = 0;
+    int64_t last_hw_estop_us = 0;
+    int64_t estop_beep_off_us = 0;
+    int64_t interact_led_off_us = 0;
 
     uint32_t hb_seq = 0;
     uint32_t cmd_seq = 0;
@@ -165,12 +228,11 @@ int main(int argc, char** argv) {
 
     std::map<std::string, PeerState> peers;
 
-    // Master 同步演练状态跟踪
     uint32_t active_round_cmd_id = 0;
     int64_t active_round_exec_master_us = 0;
     int64_t active_round_master_fire_us = 0;
     int current_demo_round = 0;
-    int demo_phase = 0;  // 0=idle, 1=wait_after_prep, 2=wait_performing_end, 3=wait_after_stop
+    int demo_phase = 0;
     int64_t demo_phase_ts_us = 0;
     bool single_demo_requested = false;
     bool auto_demo_summary_printed = false;
@@ -179,12 +241,13 @@ int main(int argc, char** argv) {
     int64_t last_hb_tx_us = 0;
     int64_t last_sync_ping_us = 0;
     int64_t last_peer_check_us = 0;
+    int64_t last_sensor_poll_us = 0;
     bool stdin_open = is_master && (isatty(STDIN_FILENO) != 0);
 
-    std::printf("[%s] swarm_node v%s started | node_id=%s role=%s platform=%s bind=%s(%s)\n",
+    std::printf("[%s] swarm_node v%s started | node_id=%s role=%s platform=%s hal=%s bind=%s(%s)\n",
                 wall_time_hms().c_str(), kFwVersion, node_id.c_str(),
-                role.c_str(), kPlatform, bus.bound_iface().c_str(),
-                bus.bound_ip().c_str());
+                role.c_str(), kPlatform, hal->backend_name(),
+                bus.bound_iface().c_str(), bus.bound_ip().c_str());
     if (is_master && auto_demo_rounds > 0) {
         std::printf("[%s] [AUTO-DEMO] enabled: waiting for workers to sync, will run %d rounds\n",
                     wall_time_hms().c_str(), auto_demo_rounds);
@@ -192,7 +255,6 @@ int main(int argc, char** argv) {
         print_master_help();
     }
 
-    // 统一发送 Heartbeat 闭包函数
     auto send_heartbeat = [&](const std::string& detail) {
         swarm_Heartbeat hb;
         std::memset(&hb, 0, sizeof(hb));
@@ -207,15 +269,63 @@ int main(int argc, char** argv) {
         hb.clock_offset_us = my_clock_offset_us;
         hb.rtt_us = my_rtt_us;
         hb.last_sync_err_us = my_last_sched_err_us;
+        hb.als = last_sensor.als;
+        hb.ps = last_sensor.ps;
+        hb.imu_g_delta = last_sensor.imu_g_delta;
         copy_cstr(hb.detail, detail);
         bus.publish_heartbeat(hb);
     };
 
-    // 本地应用命令（Worker 收到 DDS 命令，以及 Master 发出命令后同步应用到自身）
+    // 进入 ESTOP 时立即中止时间轴、点亮红灯并短鸣 200ms 警示（避免长鸣刺耳）
+    auto enter_estop_hardware_safe = [&]() {
+        trigger.cancel();
+        timeline.abort();
+        interact_led_off_us = 0;
+        hal->set_alarm(true, true);
+        estop_beep_off_us = monotonic_us() + 200000LL;
+    };
+
+    // 任意节点广播全群 ESTOP（物理按键 / IMU 剧烈晃动 / 控制台触发）
+    auto broadcast_estop = [&](const std::string& reason) {
+        swarm_SwarmEstop es;
+        std::memset(&es, 0, sizeof(es));
+        copy_cstr(es.source_id, node_id);
+        es.estop_seq = ++estop_seq;
+        es.active = 1;
+        copy_cstr(es.reason, reason);
+        bus.publish_estop(es);
+
+        FsmDecision dec = fsm.trigger_estop(node_id, reason);
+        enter_estop_hardware_safe();
+        std::printf("[%s] [ESTOP LOCAL+BCAST] source=%s reason=%s | %s -> ESTOP\n",
+                    wall_time_hms().c_str(), node_id.c_str(), reason.c_str(),
+                    state_name(dec.prev_state));
+        send_heartbeat("ESTOP:" + reason);
+    };
+
     auto handle_command = [&](const CommandInput& cmd) {
         FsmDecision dec = fsm.apply_command(cmd);
         if (dec.cancel_scheduled) {
             trigger.cancel();
+            timeline.abort();
+            estop_beep_off_us = 0;
+            interact_led_off_us = 0;
+            hal->set_alarm(false, false);
+        }
+        if (dec.accepted && cmd.cmd_type == CMD_LOAD_SCRIPT) {
+            std::string parse_err;
+            if (timeline.load_json(cmd.payload, &parse_err)) {
+                std::printf("[%s] [SCRIPT HOT-LOADED] id=%u name='%s' events=%zu duration=%lldms\n",
+                            wall_time_hms().c_str(), cmd.cmd_id,
+                            timeline.script().name.c_str(),
+                            timeline.script().events.size(),
+                            static_cast<long long>(timeline.script().duration_ms));
+            } else {
+                std::printf("[%s] [SCRIPT ERROR] id=%u invalid JSON: %s (keeping '%s')\n",
+                            wall_time_hms().c_str(), cmd.cmd_id,
+                            parse_err.c_str(), timeline.script().name.c_str());
+            }
+            return;
         }
         if (dec.accepted && dec.schedule_start) {
             trigger.arm(cmd.cmd_id, cmd.exec_master_us, my_clock_offset_us);
@@ -240,7 +350,6 @@ int main(int argc, char** argv) {
         }
     };
 
-    // Master 广播 SwarmCmd 并同步作用到本机
     auto master_broadcast_cmd = [&](int32_t type, int32_t prio,
                                     int64_t exec_master_us,
                                     const std::string& payload) -> uint32_t {
@@ -266,43 +375,22 @@ int main(int argc, char** argv) {
         return msg.cmd_id;
     };
 
-    // Master 广播 ESTOP
-    auto broadcast_estop = [&](const std::string& reason) {
-        swarm_SwarmEstop es;
-        std::memset(&es, 0, sizeof(es));
-        copy_cstr(es.source_id, node_id);
-        es.estop_seq = ++estop_seq;
-        es.active = 1;
-        copy_cstr(es.reason, reason);
-        bus.publish_estop(es);
-
-        FsmDecision dec = fsm.trigger_estop(node_id, reason);
-        if (dec.cancel_scheduled) {
-            trigger.cancel();
-        }
-        std::printf("[%s] [ESTOP LOCAL+BCAST] source=%s reason=%s | %s -> ESTOP\n",
-                    wall_time_hms().c_str(), node_id.c_str(), reason.c_str(),
-                    state_name(dec.prev_state));
-        send_heartbeat("ESTOP:" + reason);
-    };
-
     auto print_status_table = [&]() {
-        std::printf("\n[%s] === Swarm Status (self=%s role=%s state=%s expr=%s) ===\n",
-                    wall_time_hms().c_str(), node_id.c_str(), role.c_str(),
-                    state_name(fsm.state()), expr_name(fsm.expression()));
+        std::printf("\n[%s] === Swarm Status (self=%s state=%s expr=%s script='%s') ===\n",
+                    wall_time_hms().c_str(), node_id.c_str(),
+                    state_name(fsm.state()), expr_name(fsm.expression()),
+                    timeline.script().name.c_str());
         for (std::map<std::string, PeerState>::const_iterator it = peers.begin();
              it != peers.end(); ++it) {
             const PeerState& p = it->second;
-            std::printf("  %-10s (%-11s) %-7s state=%-10s samples=%zu min_rtt=%.2fms offset=%lldus bound=%.2fms\n",
+            std::printf("  %-10s (%-11s) %-7s state=%-10s expr=%-5s min_rtt=%.2fms | ALS=%u PS=%u dG=%.2fg\n",
                         p.node_id.c_str(), p.platform.c_str(),
                         p.online ? "ONLINE" : "OFFLINE",
-                        state_name(p.state),
-                        p.rtt_filter.sample_count(),
+                        state_name(p.state), expr_name(p.expression),
                         p.rtt_filter.has_estimate() ? (p.rtt_filter.min_rtt_us() / 1000.0) : -1.0,
-                        static_cast<long long>(p.rtt_filter.best_offset_us()),
-                        p.rtt_filter.has_estimate() ? (p.rtt_filter.theoretical_err_bound_us() / 1000.0) : -1.0);
+                        p.als, p.ps, p.imu_g_delta);
         }
-        std::printf("==================================================================\n");
+        std::printf("==========================================================================\n");
     };
 
     auto print_auto_demo_summary = [&]() {
@@ -327,7 +415,16 @@ int main(int argc, char** argv) {
     while (g_running) {
         const int64_t now_us = monotonic_us();
 
-        // 1. 优先处理急停广播（最高优先级）
+        // 0. 本地硬件物理按键急停扫描（每次循环微秒级非阻塞检查，优先级最高）
+        if (hal->poll_key_pressed()) {
+            if (now_us - last_hw_estop_us >= 500000LL) {
+                last_hw_estop_us = now_us;
+                demo_phase = 0;
+                broadcast_estop("HW_KEY0_ESTOP");
+            }
+        }
+
+        // 1. 优先处理远端全群急停广播
         std::vector<swarm_SwarmEstop> estops = bus.take_estops();
         for (size_t i = 0; i < estops.size(); ++i) {
             const swarm_SwarmEstop& es = estops[i];
@@ -335,10 +432,9 @@ int main(int argc, char** argv) {
                 continue;
             }
             if (es.active == 1) {
+                demo_phase = 0;
                 FsmDecision dec = fsm.trigger_estop(es.source_id, es.reason);
-                if (dec.cancel_scheduled) {
-                    trigger.cancel();
-                }
+                enter_estop_hardware_safe();
                 std::printf("[%s] [RX ESTOP] from=%s seq=%u reason=%s | %s -> ESTOP\n",
                             wall_time_hms().c_str(), es.source_id, es.estop_seq,
                             es.reason, state_name(dec.prev_state));
@@ -346,7 +442,7 @@ int main(int argc, char** argv) {
             }
         }
 
-        // 2. 紧接着处理四时间戳 TimeSync（最低抖动关键路径）
+        // 2. 四时间戳 TimeSync 处理
         std::vector<swarm_TimeSync> syncs = bus.take_time_syncs();
         for (size_t i = 0; i < syncs.size(); ++i) {
             const swarm_TimeSync& ts = syncs[i];
@@ -355,7 +451,6 @@ int main(int argc, char** argv) {
             }
 
             if (!is_master && ts.kind == 0) {
-                // Worker 收到 Master PING：立刻记 t2 与 t3 回 PONG
                 const int64_t t2 = monotonic_us();
                 swarm_TimeSync pong;
                 std::memset(&pong, 0, sizeof(pong));
@@ -368,7 +463,6 @@ int main(int argc, char** argv) {
                 pong.t3_worker_tx_us = monotonic_us();
                 bus.publish_time_sync(pong);
             } else if (!is_master && ts.kind == 2) {
-                // Worker 收到 Master APPLY：更新时钟偏移并动态修正已预约的未来触发器
                 my_clock_offset_us = ts.offset_us;
                 my_rtt_us = ts.rtt_us;
                 my_synced = true;
@@ -376,7 +470,6 @@ int main(int argc, char** argv) {
                     trigger.update_offset(my_clock_offset_us);
                 }
             } else if (is_master && ts.kind == 1) {
-                // Master 收到 Worker PONG：立刻记 t4 算四时间戳 offset/rtt -> Min-RTT 滑窗 -> 发 APPLY
                 const int64_t t4 = monotonic_us();
                 std::map<std::string, PeerState>::iterator it = peers.find(ts.sender_id);
                 if (it != peers.end()) {
@@ -399,7 +492,7 @@ int main(int argc, char** argv) {
             }
         }
 
-        // 3. 处理群控命令 SwarmCmd
+        // 3. 群控命令 SwarmCmd
         std::vector<swarm_SwarmCmd> cmds = bus.take_cmds();
         for (size_t i = 0; i < cmds.size(); ++i) {
             const swarm_SwarmCmd& c = cmds[i];
@@ -419,7 +512,7 @@ int main(int argc, char** argv) {
             handle_command(in);
         }
 
-        // 4. 处理心跳 Heartbeat（节点发现、重连序号重置与同步触发偏差观测）
+        // 4. 心跳处理与同步偏差观测
         std::vector<swarm_Heartbeat> hbs = bus.take_heartbeats();
         for (size_t i = 0; i < hbs.size(); ++i) {
             const swarm_Heartbeat& hb = hbs[i];
@@ -442,6 +535,9 @@ int main(int argc, char** argv) {
             p.last_seq = hb.seq;
             p.last_seen_us = rx_now_us;
             p.online = true;
+            p.als = hb.als;
+            p.ps = hb.ps;
+            p.imu_g_delta = hb.imu_g_delta;
             p.reported_sched_err_us = hb.last_sync_err_us;
 
             if (newly_discovered || reconnected) {
@@ -456,7 +552,6 @@ int main(int argc, char** argv) {
                             p.fw_version.c_str(), peers.size());
             }
 
-            // Master 接收 Worker 触发瞬间回传的 "FIRED:<cmd_id>" 心跳，计算跨机物理同步偏差
             if (is_master && std::strncmp(hb.detail, "FIRED:", 6) == 0) {
                 uint32_t fired_cmd = static_cast<uint32_t>(std::strtoul(hb.detail + 6, NULL, 10));
                 if (fired_cmd != 0 && fired_cmd == active_round_cmd_id &&
@@ -499,10 +594,11 @@ int main(int argc, char** argv) {
             }
         }
 
-        // 5. 检查未来绝对时间戳触发器是否到期
+        // 5. 未来绝对时间戳触发 -> 以精确 target_local_us 锚定三轨时间轴开演
         if (trigger.is_armed()) {
             int64_t sched_err_us = 0;
             const uint32_t armed_cmd = trigger.cmd_id();
+            const int64_t anchor_local_us = trigger.target_local_us();
             const int64_t now_fire_us = monotonic_us();
             if (trigger.poll_fire(now_fire_us, &sched_err_us)) {
                 if (fsm.on_scheduled_start_fired()) {
@@ -512,23 +608,149 @@ int main(int argc, char** argv) {
                     }
                     char detail_buf[64];
                     std::snprintf(detail_buf, sizeof(detail_buf), "FIRED:%u", armed_cmd);
-                    // Worker 第一时间发出 FIRED 心跳供 Master 计算物理观测偏差
                     send_heartbeat(detail_buf);
-                    std::printf("[%s] [TRIGGER FIRED!] cmd=%u state=PERFORMING expr=%s | local_sched_err=%+.2fms (min_rtt=%.2fms)\n",
+                    std::printf("[%s] [TRIGGER FIRED!] cmd=%u script='%s' | local_sched_err=%+.2fms (min_rtt=%.2fms)\n",
                                 wall_time_hms().c_str(), armed_cmd,
-                                expr_name(fsm.expression()),
+                                timeline.script().name.c_str(),
                                 sched_err_us / 1000.0, my_rtt_us / 1000.0);
+                    timeline.start(anchor_local_us);
                 }
             }
         }
 
-        // 6. 定期心跳（每 1000 ms）
+        // 6. 推进三轨统一事件时间轴（EXPR / BEAT / JOINT）
+        if (timeline.is_running()) {
+            const int64_t tick_now_us = monotonic_us();
+            TimelineTickResult tr = timeline.poll(tick_now_us);
+            if (tr.beat_auto_off && fsm.state() == STATE_PERFORMING) {
+                hal->set_alarm(false, false);
+            }
+            for (size_t i = 0; i < tr.fired_events.size(); ++i) {
+                const TimelineEvent& ev = tr.fired_events[i].ev;
+                const double err_ms = tr.fired_events[i].dispatch_err_us / 1000.0;
+                if (ev.track == TRACK_EXPR) {
+                    CommandInput expr_cmd;
+                    expr_cmd.sender_id = "timeline";
+                    expr_cmd.cmd_id = 0;
+                    expr_cmd.cmd_type = CMD_SET_EXPR;
+                    expr_cmd.priority = PRIO_CHOREOGRAPHY;
+                    expr_cmd.payload = expr_name(ev.expr);
+                    fsm.apply_command(expr_cmd);
+                    std::printf("[%s] [TIMELINE +%4lldms err=%+.2fms] [EXPR ] -> %s\n",
+                                wall_time_hms().c_str(),
+                                static_cast<long long>(ev.at_ms), err_ms,
+                                expr_name(ev.expr));
+                } else if (ev.track == TRACK_BEAT) {
+                    hal->set_alarm(ev.led, ev.beep);
+                    std::printf("[%s] [TIMELINE +%4lldms err=%+.2fms] [BEAT ] led=%d beep=%d hold=%dms\n",
+                                wall_time_hms().c_str(),
+                                static_cast<long long>(ev.at_ms), err_ms,
+                                ev.led ? 1 : 0, ev.beep ? 1 : 0, ev.hold_ms);
+                } else if (ev.track == TRACK_JOINT) {
+                    std::printf("[%s] [TIMELINE +%4lldms err=%+.2fms] [JOINT] pose=%-12s angle=%+ddeg\n",
+                                wall_time_hms().c_str(),
+                                static_cast<long long>(ev.at_ms), err_ms,
+                                ev.pose.c_str(), ev.angle_deg);
+                }
+            }
+            if (tr.finished) {
+                hal->set_alarm(false, false);
+                fsm.on_performance_finished();
+                std::printf("[%s] [TIMELINE] choreography '%s' completed -> IDLE\n",
+                            wall_time_hms().c_str(), timeline.script().name.c_str());
+                send_heartbeat("SHOW_DONE");
+            }
+        }
+
+        // 7. 急停短鸣 200ms 自动静音（红灯常亮保持警示）& 交互短闪自动熄灭
+        if (estop_beep_off_us > 0 && now_us >= estop_beep_off_us) {
+            estop_beep_off_us = 0;
+            if (fsm.state() == STATE_ESTOP) {
+                hal->set_alarm(true, false);
+            }
+        }
+        if (interact_led_off_us > 0 && now_us >= interact_led_off_us) {
+            interact_led_off_us = 0;
+            if (fsm.state() == STATE_IDLE || fsm.state() == STATE_READY) {
+                hal->set_alarm(false, false);
+            }
+        }
+
+        // 8. 50ms 周期采样板载传感器（AP3216C 靠近笑眼 + ICM-20608 冲击急停）
+        if (now_us - last_sensor_poll_us >= 50000LL) {
+            last_sensor_poll_us = now_us;
+            SensorSnapshot snap;
+            if (hal->read_sensors(&snap)) {
+                last_sensor = snap;
+
+                // 8a. ICM-20608 剧烈晃动/冲击检测 -> 全群广播 ESTOP
+                if (snap.icm20608_ok) {
+                    if (snap.imu_g_delta >= imu_impact_thresh) {
+                        ++imu_spike_streak;
+                    } else {
+                        imu_spike_streak = 0;
+                    }
+                    const bool hard_hit = (snap.imu_g_delta >= imu_impact_thresh + 0.45f);
+                    if ((imu_spike_streak >= 2 || hard_hit) &&
+                        (now_us - last_hw_estop_us >= 1000000LL)) {
+                        imu_spike_streak = 0;
+                        last_hw_estop_us = now_us;
+                        demo_phase = 0;
+                        char rbuf[64];
+                        std::snprintf(rbuf, sizeof(rbuf), "HW_IMU_IMPACT_%.2fg",
+                                      snap.imu_g_delta);
+                        broadcast_estop(rbuf);
+                    }
+                }
+
+                // 8b. AP3216C 接近传感器交互（迟滞防抖：>=ps_thresh 触发，<ps_thresh/2 释放）
+                if (snap.ap3216c_ok) {
+                    const uint16_t release_thresh = static_cast<uint16_t>(ps_near_thresh / 2);
+                    if (!ps_near_latched && snap.ps >= ps_near_thresh) {
+                        ps_near_latched = true;
+                        CommandInput icmd;
+                        icmd.sender_id = "ap3216c";
+                        icmd.cmd_id = 0;
+                        icmd.cmd_type = CMD_SET_EXPR;
+                        icmd.priority = PRIO_INTERACT;
+                        icmd.payload = "HAPPY";
+                        FsmDecision dec = fsm.apply_command(icmd);
+                        if (dec.accepted) {
+                            hal->set_alarm(true, false);
+                            interact_led_off_us = monotonic_us() + 150000LL;
+                            std::printf("[%s] [HW-INTERACT] AP3216C near (ps=%u als=%u) -> EXPR=HAPPY\n",
+                                        wall_time_hms().c_str(), snap.ps, snap.als);
+                            send_heartbeat("INTERACT_NEAR");
+                        } else {
+                            std::printf("[%s] [HW-INTERACT] AP3216C near (ps=%u) ignored: state=%s reason=%s\n",
+                                        wall_time_hms().c_str(), snap.ps,
+                                        state_name(fsm.state()), dec.reason.c_str());
+                        }
+                    } else if (ps_near_latched && snap.ps < release_thresh) {
+                        ps_near_latched = false;
+                        if (fsm.state() == STATE_IDLE) {
+                            CommandInput rcmd;
+                            rcmd.sender_id = "ap3216c";
+                            rcmd.cmd_id = 0;
+                            rcmd.cmd_type = CMD_SET_EXPR;
+                            rcmd.priority = PRIO_INTERACT;
+                            rcmd.payload = "IDLE";
+                            fsm.apply_command(rcmd);
+                            std::printf("[%s] [HW-INTERACT] AP3216C away (ps=%u) -> EXPR=IDLE\n",
+                                        wall_time_hms().c_str(), snap.ps);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 9. 定期心跳（1000 ms）
         if (now_us - last_hb_tx_us >= 1000000LL) {
             last_hb_tx_us = now_us;
             send_heartbeat("hb");
         }
 
-        // 7. 节点离线检测（超过 4s 无心跳标记 OFFLINE）
+        // 10. 节点离线检测（4s 超时）
         if (now_us - last_peer_check_us >= 1000000LL) {
             last_peer_check_us = now_us;
             for (std::map<std::string, PeerState>::iterator it = peers.begin();
@@ -541,7 +763,7 @@ int main(int argc, char** argv) {
             }
         }
 
-        // 8. Master 周期性四时间戳对时（每 500 ms 向每个在线 Worker 发 PING）
+        // 11. Master 周期性四时间戳对时（500 ms）
         if (is_master && (now_us - last_sync_ping_us >= 500000LL)) {
             last_sync_ping_us = now_us;
             for (std::map<std::string, PeerState>::iterator it = peers.begin();
@@ -561,12 +783,11 @@ int main(int argc, char** argv) {
             }
         }
 
-        // 9. Master 演练流程状态机（支持手动 demo 或 --auto-demo N 轮自动同步测距）
+        // 12. Master 演练流程状态机（完整跑完 JSON 剧本或自动多轮同步测距）
         if (is_master) {
             bool need_demo = single_demo_requested ||
                              (auto_demo_rounds > 0 && current_demo_round < auto_demo_rounds);
             if (demo_phase == 0 && need_demo) {
-                // 确认至少有 1 个在线 Worker 且所有在线 Worker 至少攒够 4 组 RTT 样本（并且距启动 >= 3.5s）
                 int online_workers = 0;
                 int synced_workers = 0;
                 for (std::map<std::string, PeerState>::const_iterator it = peers.begin();
@@ -583,8 +804,9 @@ int main(int argc, char** argv) {
                     fsm.state() == STATE_IDLE) {
                     ++current_demo_round;
                     single_demo_requested = false;
-                    std::printf("\n[%s] >>> [DEMO ROUND %d] PREPARE -> START_AT (+1.5s) <<<\n",
-                                wall_time_hms().c_str(), current_demo_round);
+                    std::printf("\n[%s] >>> [DEMO ROUND %d] PREPARE -> START_AT (+1.5s, script='%s') <<<\n",
+                                wall_time_hms().c_str(), current_demo_round,
+                                timeline.script().name.c_str());
                     master_broadcast_cmd(CMD_PREPARE, PRIO_CHOREOGRAPHY, 0, "demo");
                     demo_phase = 1;
                     demo_phase_ts_us = monotonic_us();
@@ -596,11 +818,12 @@ int main(int argc, char** argv) {
                     CMD_START_AT, PRIO_CHOREOGRAPHY, active_round_exec_master_us, "demo");
                 demo_phase = 2;
                 demo_phase_ts_us = active_round_exec_master_us;
-            } else if (demo_phase == 2 && (now_us - demo_phase_ts_us >= 1200000LL)) {
-                master_broadcast_cmd(CMD_STOP, PRIO_CONSOLE_STOP, 0, "demo_done");
+            } else if (demo_phase == 2 &&
+                       (now_us >= active_round_exec_master_us + 200000LL) &&
+                       !timeline.is_running() && !trigger.is_armed()) {
                 demo_phase = 3;
                 demo_phase_ts_us = monotonic_us();
-            } else if (demo_phase == 3 && (now_us - demo_phase_ts_us >= 600000LL)) {
+            } else if (demo_phase == 3 && (now_us - demo_phase_ts_us >= 800000LL)) {
                 demo_phase = 0;
                 if (auto_demo_rounds > 0 && current_demo_round >= auto_demo_rounds &&
                     !auto_demo_summary_printed) {
@@ -610,9 +833,9 @@ int main(int argc, char** argv) {
             }
         }
 
-        // 10. Master 交互式终端命令（非阻塞检测 stdin）
+        // 13. Master 交互终端命令
         if (stdin_open && stdin_has_line()) {
-            char line[128];
+            char line[256];
             if (std::fgets(line, sizeof(line), stdin) == NULL) {
                 stdin_open = false;
             } else {
@@ -631,6 +854,16 @@ int main(int argc, char** argv) {
                                     state_name(fsm.state()));
                     } else {
                         single_demo_requested = true;
+                    }
+                } else if (cmd_str.compare(0, 5, "load ") == 0) {
+                    std::string path = cmd_str.substr(5);
+                    std::string text;
+                    if (!read_file_text(path, &text)) {
+                        std::printf("[ERR] cannot read script file: %s\n", path.c_str());
+                    } else if (text.size() >= 2048U) {
+                        std::printf("[ERR] script too large (%zu >= 2048 bytes)\n", text.size());
+                    } else {
+                        master_broadcast_cmd(CMD_LOAD_SCRIPT, PRIO_CHOREOGRAPHY, 0, text);
                     }
                 } else if (cmd_str == "prep") {
                     master_broadcast_cmd(CMD_PREPARE, PRIO_CHOREOGRAPHY, 0, "manual");
@@ -658,16 +891,27 @@ int main(int argc, char** argv) {
             }
         }
 
-        // 11. 高精度事件等待：平时用 WaitSet 等 DDS（低 CPU + 微秒级响应），
-        //     临近未来触发点 2ms 内改用绝对时间 clock_nanosleep 保证亚毫秒唤醒精度
-        int64_t wait_us = 20000LL;  // 20ms 上限保证 stdin 与周期任务及时响应
+        // 14. 统一高精度事件等待：合并未来触发点、三轨时间轴事件点、声光关断三个截止时间
+        int64_t next_deadline = -1LL;
         if (trigger.is_armed()) {
-            const int64_t rem_us = trigger.remaining_us(monotonic_us());
+            next_deadline = trigger.target_local_us();
+        }
+        const int64_t tl_dl = timeline.next_deadline_us();
+        if (tl_dl > 0 && (next_deadline < 0 || tl_dl < next_deadline)) {
+            next_deadline = tl_dl;
+        }
+        if (estop_beep_off_us > 0 && (next_deadline < 0 || estop_beep_off_us < next_deadline)) {
+            next_deadline = estop_beep_off_us;
+        }
+
+        int64_t wait_us = 15000LL;  // 15ms 上限：兼顾 50ms 传感器采样与按键/stdin 响应
+        if (next_deadline > 0) {
+            const int64_t rem_us = next_deadline - monotonic_us();
             if (rem_us <= 0) {
                 continue;
             }
             if (rem_us <= 2000LL) {
-                sleep_until_mono_us(trigger.target_local_us());
+                sleep_until_mono_us(next_deadline);
                 continue;
             }
             if (rem_us - 1500LL < wait_us) {
@@ -679,6 +923,7 @@ int main(int argc, char** argv) {
 
     std::printf("[%s] swarm_node %s shutting down cleanly.\n",
                 wall_time_hms().c_str(), node_id.c_str());
+    hal->shutdown();
     bus.shutdown();
     return EXIT_SUCCESS;
 }

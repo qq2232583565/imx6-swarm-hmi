@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(imx6-swarm-hmi VERSION 0.2.0 LANGUAGES C CXX)
+project(imx6-swarm-hmi VERSION 0.3.0 LANGUAGES C CXX)
 
 set(CMAKE_C_STANDARD 99)
 set(CMAKE_CXX_STANDARD 11)
@@ -8,13 +8,22 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 find_package(Threads REQUIRED)
 
-set(CDDS_HOST_IDLC "${CMAKE_CURRENT_SOURCE_DIR}/third_party/cyclonedds/install-x86/bin/idlc")
 if(CMAKE_CROSSCOMPILING)
+    set(DEFAULT_MOCK OFF)
     set(CDDS_PREFIX "${CMAKE_CURRENT_SOURCE_DIR}/third_party/cyclonedds/install-arm")
 else()
+    set(DEFAULT_MOCK ON)
     set(CDDS_PREFIX "${CMAKE_CURRENT_SOURCE_DIR}/third_party/cyclonedds/install-x86")
 endif()
 
+option(ENABLE_MOCK "Use x86 mock HAL instead of i.MX6ULL hardware drivers" ${DEFAULT_MOCK})
+if(ENABLE_MOCK)
+    set(HAL_SRC src/hal/hal_mock.cpp)
+else()
+    set(HAL_SRC src/hal/hal_imx6.cpp)
+endif()
+
+set(CDDS_HOST_IDLC "${CMAKE_CURRENT_SOURCE_DIR}/third_party/cyclonedds/install-x86/bin/idlc")
 set(IDL_GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
 file(MAKE_DIRECTORY "${IDL_GEN_DIR}")
 set(IDL_SRC "${CMAKE_CURRENT_SOURCE_DIR}/idl/SwarmMsg.idl")
@@ -29,10 +38,11 @@ add_custom_command(
     COMMENT "Generating CycloneDDS C types from SwarmMsg.idl"
 )
 
-# 1. 纯算法核心库（零 DDS/硬件依赖，便于宿主 CTest 与 Valgrind 完整单测）
+# 1. 纯算法核心库（状态机 + 四时间戳对时 + JSON 三轨统一时间轴调度器）
 add_library(swarm_core STATIC
     src/core/swarm_fsm.cpp
     src/core/time_sync.cpp
+    src/core/timeline.cpp
 )
 target_include_directories(swarm_core PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
@@ -43,6 +53,7 @@ target_compile_options(swarm_core PRIVATE -Wall -Wextra -O2 -g)
 add_executable(swarm_node
     src/main_node.cpp
     src/dds/dds_bus.cpp
+    "${HAL_SRC}"
     "${IDL_GEN_C}"
 )
 target_include_directories(swarm_node PRIVATE

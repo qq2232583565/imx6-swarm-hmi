@@ -1,5 +1,6 @@
 #include "core/swarm_fsm.h"
 #include "core/time_sync.h"
+#include "core/timeline.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -83,7 +84,6 @@ static void test_fsm_normal_lifecycle() {
 static void test_fsm_guards_and_invalid_inputs() {
     SwarmFsm fsm;
 
-    // 未 PREPARE 直接 START_AT 必须拒绝
     CommandInput start;
     start.sender_id = "sim-02";
     start.cmd_id = 1;
@@ -94,7 +94,6 @@ static void test_fsm_guards_and_invalid_inputs() {
     EXPECT_TRUE(!d1.accepted);
     EXPECT_EQ(fsm.state(), STATE_IDLE);
 
-    // PREPARE 后传入非法的 exec_master_us <= 0 必须拒绝
     CommandInput prep;
     prep.sender_id = "sim-02";
     prep.cmd_id = 2;
@@ -119,7 +118,6 @@ static void test_fsm_priority_conflict_resolution() {
     EXPECT_TRUE(fsm.on_scheduled_start_fired());
     EXPECT_EQ(fsm.state(), STATE_PERFORMING);
 
-    // 演出中低优先级手势/接近表情（20）不可抢占演出（50）
     CommandInput interact;
     interact.sender_id = "board-01";
     interact.cmd_id = 1;
@@ -130,7 +128,6 @@ static void test_fsm_priority_conflict_resolution() {
     EXPECT_TRUE(!d_low.accepted);
     EXPECT_EQ(fsm.expression(), EXPR_DANCE);
 
-    // 高优先级控制台 STOP（80）可以立即抢占演出（50）
     CommandInput stop;
     stop.sender_id = "console";
     stop.cmd_id = 1;
@@ -140,7 +137,6 @@ static void test_fsm_priority_conflict_resolution() {
     EXPECT_TRUE(d_hi.accepted);
     EXPECT_EQ(fsm.state(), STATE_IDLE);
 
-    // 回到 IDLE 后低优先级表情交互恢复可用
     interact.cmd_id = 2;
     FsmDecision d_idle = fsm.apply_command(interact);
     EXPECT_TRUE(d_idle.accepted);
@@ -157,18 +153,15 @@ static void test_fsm_estop_preemption_and_hard_lock() {
     prep.priority = PRIO_CHOREOGRAPHY;
     EXPECT_TRUE(fsm.apply_command(prep).accepted);
 
-    // 准备倒计时期间触发急停：强制锁入 ESTOP 且取消调度
     FsmDecision d_es = fsm.trigger_estop("board-01", "KEY0_PRESSED");
     EXPECT_TRUE(d_es.accepted);
     EXPECT_TRUE(d_es.cancel_scheduled);
     EXPECT_EQ(fsm.state(), STATE_ESTOP);
     EXPECT_EQ(fsm.expression(), EXPR_ESTOP);
 
-    // 竞态防护：即使旧定时器意外触发，ESTOP 态也绝不能进入 PERFORMING
     EXPECT_TRUE(!fsm.on_scheduled_start_fired());
     EXPECT_EQ(fsm.state(), STATE_ESTOP);
 
-    // ESTOP 态下普通命令全部被锁死
     CommandInput cmd;
     cmd.sender_id = "sim-02";
     cmd.cmd_id = 2;
@@ -176,14 +169,12 @@ static void test_fsm_estop_preemption_and_hard_lock() {
     cmd.priority = PRIO_CHOREOGRAPHY;
     EXPECT_TRUE(!fsm.apply_command(cmd).accepted);
 
-    // 低优先级 RESET_ESTOP 也拒绝
     cmd.cmd_id = 3;
     cmd.cmd_type = CMD_RESET_ESTOP;
     cmd.priority = PRIO_INTERACT;
     EXPECT_TRUE(!fsm.apply_command(cmd).accepted);
     EXPECT_EQ(fsm.state(), STATE_ESTOP);
 
-    // 高优先级 RESET_ESTOP 才允许解锁回 IDLE
     cmd.cmd_id = 4;
     cmd.cmd_type = CMD_RESET_ESTOP;
     cmd.priority = PRIO_ESTOP;
@@ -204,41 +195,34 @@ static void test_fsm_cmd_id_dedup() {
     c1.payload = "HAPPY";
     EXPECT_TRUE(fsm.apply_command(c1).accepted);
 
-    // 同 sender 重复 cmd_id 或更小 cmd_id 拒绝
     EXPECT_TRUE(!fsm.apply_command(c1).accepted);
     c1.cmd_id = 4;
     EXPECT_TRUE(!fsm.apply_command(c1).accepted);
 
-    // 重置该 sender 序号（模拟对端重启重连）后可重新接收
     fsm.reset_sender_seq("sim-02");
     c1.cmd_id = 1;
     EXPECT_TRUE(fsm.apply_command(c1).accepted);
 }
 
 static void test_four_timestamp_math() {
-    // 场景 1：Worker 单调时钟比 Master 快 4 秒（offset = M - W = -4,000,000 us）
-    // 单程延迟 500 us，Worker 处理耗时 100 us
     FourTimestampResult r1 = compute_four_timestamp_sync(
         1000000LL, 5000500LL, 5000600LL, 1001100LL);
     EXPECT_TRUE(r1.valid);
     EXPECT_EQ(r1.rtt_us, 1000LL);
     EXPECT_EQ(r1.offset_us, -4000000LL);
 
-    // 场景 2：Worker 单调时钟比 Master 慢 10 秒（offset = +10,000,000 us）
-    // 单程延迟 300 us，Worker 处理耗时 50 us
     FourTimestampResult r2 = compute_four_timestamp_sync(
         20000000LL, 10000300LL, 10000350LL, 20000650LL);
     EXPECT_TRUE(r2.valid);
     EXPECT_EQ(r2.rtt_us, 600LL);
     EXPECT_EQ(r2.offset_us, 10000000LL);
 
-    // 场景 3：非法时间倒退或超大 RTT 必须判为无效
     FourTimestampResult r_bad1 = compute_four_timestamp_sync(
-        1000LL, 2000LL, 2500LL, 1200LL);  // rtt = 200 - 500 = -300 < 0
+        1000LL, 2000LL, 2500LL, 1200LL);
     EXPECT_TRUE(!r_bad1.valid);
 
     FourTimestampResult r_bad2 = compute_four_timestamp_sync(
-        1000000LL, 1000000LL, 1000000LL, 2000000LL);  // rtt = 1,000,000 > 500,000
+        1000000LL, 1000000LL, 1000000LL, 2000000LL);
     EXPECT_TRUE(!r_bad2.valid);
 }
 
@@ -246,15 +230,13 @@ static void test_min_rtt_sliding_window() {
     MinRttFilter filter(4, 500000LL);
     EXPECT_TRUE(!filter.has_estimate());
 
-    // 注入 2 个正常低抖动样本 + 1 个 20ms 非对称拥塞毛刺样本
     EXPECT_TRUE(filter.add_sample(800LL, -4000000LL, 1000LL));
     EXPECT_TRUE(filter.add_sample(600LL, -4000010LL, 2000LL));
-    EXPECT_TRUE(filter.add_sample(20600LL, -3990000LL, 3000LL));  // 毛刺！
+    EXPECT_TRUE(filter.add_sample(20600LL, -3990000LL, 3000LL));
     EXPECT_EQ(filter.min_rtt_us(), 600LL);
     EXPECT_EQ(filter.best_offset_us(), -4000010LL);
     EXPECT_EQ(filter.theoretical_err_bound_us(), 300LL);
 
-    // 再写入 4 个较新样本（晶振缓慢漂移 +100us），旧样本自然滑出窗口
     EXPECT_TRUE(filter.add_sample(700LL, -3999900LL, 4000LL));
     EXPECT_TRUE(filter.add_sample(680LL, -3999910LL, 5000LL));
     EXPECT_TRUE(filter.add_sample(650LL, -3999905LL, 6000LL));
@@ -266,12 +248,10 @@ static void test_min_rtt_sliding_window() {
 
 static void test_future_trigger_conversion_and_fire() {
     FutureTrigger trig;
-    // offset = M - W = -4,000,000 => Master 3,000,000 对应 Worker 7,000,000
     trig.arm(42, 3000000LL, -4000000LL);
     EXPECT_TRUE(trig.is_armed());
     EXPECT_EQ(trig.target_local_us(), 7000000LL);
 
-    // 倒计时中途收到更精确的新偏移，自动修正本地触发目标
     trig.update_offset(-4000100LL);
     EXPECT_EQ(trig.target_local_us(), 7000100LL);
 
@@ -281,7 +261,130 @@ static void test_future_trigger_conversion_and_fire() {
 
     EXPECT_TRUE(trig.poll_fire(7000250LL, &err_us));
     EXPECT_TRUE(!trig.is_armed());
-    EXPECT_EQ(err_us, 150LL);  // 晚醒了 150 us
+    EXPECT_EQ(err_us, 150LL);
+}
+
+static void test_timeline_parse_default_json() {
+    TimelineScript script;
+    std::string err;
+    std::string json = default_choreography_json();
+    // 必须小于 SwarmCmd.payload 的 2048 字节上限以便 DDS 热下发
+    EXPECT_TRUE(json.size() < 2048U);
+    EXPECT_TRUE(parse_choreography_json(json, &script, &err));
+    EXPECT_EQ(script.duration_ms, 6000LL);
+    EXPECT_EQ(script.events.size(), 16U);
+    EXPECT_EQ(script.events[0].track, TRACK_EXPR);
+    EXPECT_EQ(script.events[0].expr, EXPR_DANCE);
+    EXPECT_EQ(script.events[1].track, TRACK_BEAT);
+    EXPECT_EQ(script.events[2].track, TRACK_JOINT);
+    EXPECT_EQ(script.events[7].angle_deg, -35);
+}
+
+static void test_timeline_parse_sorts_and_ignores_extra_fields() {
+    const std::string json =
+        "{"
+        "\"name\":\"unsorted_test\","
+        "\"duration_ms\":2000,"
+        "\"author\":\"test\","
+        "\"events\":["
+        "{\"at_ms\":500,\"track\":\"joint\",\"pose\":\"WAVE\",\"angle\":-45,\"extra\":123},"
+        "{\"at_ms\":0,\"track\":\"expr\",\"expr\":\"HAPPY\"},"
+        "{\"at_ms\":0,\"track\":\"beat\",\"led\":true,\"beep\":false,\"hold_ms\":100}"
+        "]"
+        "}";
+    TimelineScript script;
+    std::string err;
+    EXPECT_TRUE(parse_choreography_json(json, &script, &err));
+    EXPECT_EQ(script.events.size(), 3U);
+    EXPECT_EQ(script.events[0].at_ms, 0LL);
+    EXPECT_EQ(script.events[0].track, TRACK_EXPR);
+    EXPECT_EQ(script.events[1].at_ms, 0LL);
+    EXPECT_EQ(script.events[1].track, TRACK_BEAT);
+    EXPECT_EQ(script.events[2].at_ms, 500LL);
+    EXPECT_EQ(script.events[2].angle_deg, -45);
+}
+
+static void test_timeline_rejects_malformed_json() {
+    TimelineScript script;
+    std::string err;
+    EXPECT_TRUE(!parse_choreography_json("", &script, &err));
+    EXPECT_TRUE(!parse_choreography_json("{}", &script, &err));
+    EXPECT_TRUE(!parse_choreography_json("{\"events\":[]}", &script, &err));
+    EXPECT_TRUE(!parse_choreography_json(
+        "{\"events\":[{\"at_ms\":-5,\"track\":\"expr\",\"expr\":\"HAPPY\"}]}",
+        &script, &err));
+    EXPECT_TRUE(!parse_choreography_json(
+        "{\"events\":[{\"at_ms\":0,\"track\":\"unknown_track\"}]}",
+        &script, &err));
+    EXPECT_TRUE(!parse_choreography_json(
+        "{\"events\":[{\"at_ms\":0,\"track\":\"expr\",\"expr\":\"BAD_EXPR\"}]}",
+        &script, &err));
+}
+
+static void test_timeline_three_track_dispatch_and_beat_auto_off() {
+    TimelineScheduler sched;
+    std::string err;
+    const std::string json =
+        "{"
+        "\"name\":\"mini_show\","
+        "\"duration_ms\":1000,"
+        "\"events\":["
+        "{\"at_ms\":0,\"track\":\"expr\",\"expr\":\"DANCE\"},"
+        "{\"at_ms\":0,\"track\":\"beat\",\"led\":1,\"beep\":1,\"hold_ms\":100},"
+        "{\"at_ms\":500,\"track\":\"joint\",\"pose\":\"SALUTE\",\"angle\":90}"
+        "]"
+        "}";
+    EXPECT_TRUE(sched.load_json(json, &err));
+
+    const int64_t t0 = 10000000LL;
+    EXPECT_TRUE(sched.start(t0));
+    EXPECT_EQ(sched.next_deadline_us(), t0);
+
+    // t0 + 200us：第 0ms 的 expr 和 beat 一起触发，误差精确报告 +200us
+    TimelineTickResult r0 = sched.poll(t0 + 200LL);
+    EXPECT_EQ(r0.fired_events.size(), 2U);
+    EXPECT_EQ(r0.fired_events[0].dispatch_err_us, 200LL);
+    EXPECT_TRUE(sched.beat_active());
+    EXPECT_TRUE(!r0.beat_auto_off);
+    // 下一个截止点应为 100ms 的声光自动关断（早于 500ms 的关节事件）
+    EXPECT_EQ(sched.next_deadline_us(), t0 + 100000LL);
+
+    // t0 + 100ms：声光脉冲自动关断，下一截止点推进到 500ms
+    TimelineTickResult r1 = sched.poll(t0 + 100000LL);
+    EXPECT_EQ(r1.fired_events.size(), 0U);
+    EXPECT_TRUE(r1.beat_auto_off);
+    EXPECT_TRUE(!sched.beat_active());
+    EXPECT_EQ(sched.next_deadline_us(), t0 + 500000LL);
+
+    // t0 + 500.5ms：关节事件触发（锚定 t0，无累计漂移）
+    TimelineTickResult r2 = sched.poll(t0 + 500500LL);
+    EXPECT_EQ(r2.fired_events.size(), 1U);
+    EXPECT_EQ(r2.fired_events[0].ev.track, TRACK_JOINT);
+    EXPECT_EQ(r2.fired_events[0].dispatch_err_us, 500LL);
+    EXPECT_TRUE(!r2.finished);
+
+    // t0 + 1000ms：演出自然结束
+    TimelineTickResult r3 = sched.poll(t0 + 1000000LL);
+    EXPECT_TRUE(r3.finished);
+    EXPECT_TRUE(!sched.is_running());
+}
+
+static void test_timeline_abort_on_estop() {
+    TimelineScheduler sched;
+    std::string err;
+    EXPECT_TRUE(sched.load_json(default_choreography_json(), &err));
+    EXPECT_TRUE(sched.start(5000000LL));
+    TimelineTickResult r0 = sched.poll(5000000LL);
+    EXPECT_EQ(r0.fired_events.size(), 3U);
+
+    // 模拟中途 ESTOP 抢占
+    sched.abort();
+    EXPECT_TRUE(!sched.is_running());
+    EXPECT_EQ(sched.next_deadline_us(), -1LL);
+
+    TimelineTickResult r1 = sched.poll(9000000LL);
+    EXPECT_EQ(r1.fired_events.size(), 0U);
+    EXPECT_TRUE(!r1.finished);
 }
 
 int main() {
@@ -293,6 +396,11 @@ int main() {
     RUN_TEST(test_four_timestamp_math);
     RUN_TEST(test_min_rtt_sliding_window);
     RUN_TEST(test_future_trigger_conversion_and_fire);
+    RUN_TEST(test_timeline_parse_default_json);
+    RUN_TEST(test_timeline_parse_sorts_and_ignores_extra_fields);
+    RUN_TEST(test_timeline_rejects_malformed_json);
+    RUN_TEST(test_timeline_three_track_dispatch_and_beat_auto_off);
+    RUN_TEST(test_timeline_abort_on_estop);
 
     std::printf("\n=== Summary: %d run, %d failed ===\n", g_tests_run, g_tests_failed);
     return (g_tests_failed == 0) ? EXIT_SUCCESS : EXIT_FAILURE;
